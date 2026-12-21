@@ -194,7 +194,7 @@ class Overlay(ctx: Context) : View(ctx) {
 }
 
 class MainActivity : ComponentActivity() {
-    private val port = 24681
+    private val GAME_PORT = 24681
     private val myId = UUID.randomUUID().toString().substring(0, 6)
     private var myName = "Player" + Random.nextInt(10, 99)
 
@@ -665,12 +665,36 @@ class MainActivity : ComponentActivity() {
     }
 
     // ------------------------------------------------------------ network (UDP broadcast on same Wi-Fi)
+    private fun broadcastTargets(): List<InetAddress> {
+        val list = ArrayList<InetAddress>()
+        try {
+            val ifs = java.net.NetworkInterface.getNetworkInterfaces()
+            while (ifs != null && ifs.hasMoreElements()) {
+                val ni = ifs.nextElement()
+                if (!ni.isUp || ni.isLoopback) continue
+                for (ia in ni.interfaceAddresses) {
+                    val b = ia.broadcast
+                    if (b != null && !list.contains(b)) list.add(b)
+                }
+            }
+        } catch (_: Exception) {
+        }
+        try {
+            val g = InetAddress.getByName("255.255.255.255")
+            if (!list.contains(g)) list.add(g)
+        } catch (_: Exception) {
+        }
+        return list
+    }
+
     private fun send(msg: String) {
         netExec.execute {
-            try {
-                val d = msg.toByteArray()
-                socket?.send(DatagramPacket(d, d.size, InetAddress.getByName("255.255.255.255"), port))
-            } catch (_: Exception) {
+            val d = msg.toByteArray()
+            for (addr in broadcastTargets()) {
+                try {
+                    socket?.send(DatagramPacket(d, d.size, addr, GAME_PORT))
+                } catch (_: Exception) {
+                }
             }
         }
     }
@@ -685,7 +709,7 @@ class MainActivity : ComponentActivity() {
             socket = DatagramSocket(null).apply {
                 reuseAddress = true
                 broadcast = true
-                bind(InetSocketAddress(port))
+                bind(InetSocketAddress(GAME_PORT))
             }
         } catch (e: Exception) {
             Toast.makeText(this, "Network error: ${e.message}", Toast.LENGTH_LONG).show()
