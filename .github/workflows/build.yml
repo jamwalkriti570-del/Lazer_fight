@@ -15,8 +15,10 @@ jobs:
         run: |
           rm -rf app
           mkdir -p app/src/main/java/com/example/lasertag
+          mkdir -p app/src/main/res/drawable
           cp app.gradle.kts app/build.gradle.kts
           cp AndroidManifest.xml app/src/main/AndroidManifest.xml
+          cp ic_launcher.xml app/src/main/res/drawable/ic_launcher.xml
           cp MainActivity.kt app/src/main/java/com/example/lasertag/MainActivity.kt
 
       - uses: actions/setup-java@v4
