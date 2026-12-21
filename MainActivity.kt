@@ -79,6 +79,12 @@ class Overlay(ctx: Context) : View(ctx) {
     var hp = 100
     var lines: List<String> = emptyList()
     var msg = ""
+    var aimX = 0f          // crosshair offset from centre (view px): gyro + recoil
+    var aimY = 0f
+    var spreadPx = 0f      // current bullet spread radius (view px)
+    var ammo = 0
+    var mag = 0
+    var reloading = false
     private val p = Paint(Paint.ANTI_ALIAS_FLAG)
     private val tp = Paint(Paint.ANTI_ALIAS_FLAG)
 
@@ -92,6 +98,16 @@ class Overlay(ctx: Context) : View(ctx) {
     private val bmpPaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
     private val srcR = Rect()
     private val dstR = android.graphics.RectF()
+
+    /** View-centre se (offX, offY) pixel offset ko camera-image coordinates me badalta hai. */
+    fun toImagePoint(offX: Float, offY: Float): android.graphics.PointF {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val k = maxOf(w / imgW, h / imgH)
+        val dx = (w - imgW * k) / 2f
+        val dy = (h - imgH * k) / 2f
+        return android.graphics.PointF((w / 2f + offX - dx) / k, (h / 2f + offY - dy) / k)
+    }
 
     private fun part(c: Canvas, cx: Float, by: Float, s: Float, l: Float, t: Float, r: Float, b: Float, col: Int) {
         p.style = Paint.Style.FILL
@@ -181,11 +197,13 @@ class Overlay(ctx: Context) : View(ctx) {
         p.style = Paint.Style.STROKE
         p.strokeWidth = 4f
         p.color = if (now < hitUntil) Color.RED else Color.WHITE
-        c.drawCircle(cx, cy, 36f * s, p)
-        c.drawLine(cx - 64f * s, cy, cx - 18f * s, cy, p)
-        c.drawLine(cx + 18f * s, cy, cx + 64f * s, cy, p)
-        c.drawLine(cx, cy - 64f * s, cx, cy - 18f * s, p)
-        c.drawLine(cx, cy + 18f * s, cx, cy + 64f * s, p)
+        val hx = cx + aimX
+        val hy = cy + aimY
+        c.drawCircle(hx, hy, maxOf(36f * s, spreadPx), p)
+        c.drawLine(hx - 64f * s, hy, hx - 18f * s, hy, p)
+        c.drawLine(hx + 18f * s, hy, hx + 64f * s, hy, p)
+        c.drawLine(hx, hy - 64f * s, hx, hy - 18f * s, p)
+        c.drawLine(hx, hy + 18f * s, hx, hy + 64f * s, p)
 
         drawGun(c, w, h, s, now)
 
@@ -220,6 +238,11 @@ class Overlay(ctx: Context) : View(ctx) {
             y += 38f * s
         }
 
+        // ammo (bottom centre)
+        tp.textAlign = Paint.Align.CENTER
+        tp.textSize = 30f * s
+        c.drawText(if (reloading) "RELOADING..." else "AMMO $ammo / $mag", cx, h - 28f * s, tp)
+
         if (msg.isNotEmpty()) {
             tp.textAlign = Paint.Align.CENTER
             tp.textSize = 40f * s
@@ -248,6 +271,14 @@ class MainActivity : ComponentActivity() {
     private var msgUntil = 0L
     private var targetId: String? = null
     private var inGame = false
+
+    private lateinit var guns: List<GunController>
+    private lateinit var gyro: GyroAim
+    private var gyroOn = true
+    private var gyroX = 0f
+    private var gyroY = 0f
+    private var lastFrame = 0L
+    private lateinit var gyroBtn: Button
 
     private val peers = ConcurrentHashMap<String, Peer>()
     private var socket: DatagramSocket? = null
@@ -334,9 +365,12 @@ class MainActivity : ComponentActivity() {
             when (e.action) {
                 MotionEvent.ACTION_DOWN -> {
                     firing = true
-                    tryFire()
+                    if (inGame && alive) guns[weapon].pressTrigger()
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> firing = false
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    firing = false
+                    guns[weapon].releaseTrigger()
+                }
             }
             true
         }
@@ -344,6 +378,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun selectWeapon(i: Int) {
+        if (::guns.isInitialized) guns[weapon].releaseTrigger()
         weapon = i
         for ((idx, b) in weaponBtns.withIndex()) {
             b.setBackgroundColor(if (idx == i) Color.parseColor("#FF2D55") else Color.argb(170, 20, 24, 40))
@@ -440,11 +475,36 @@ class MainActivity : ComponentActivity() {
         g.addView(targetBtn, FrameLayout.LayoutParams(dp(150), dp(44), Gravity.TOP or Gravity.END).apply {
             setMargins(0, dp(12), dp(16), 0)
         })
+
+        gyroBtn = flatBtn("Gyro: ON", Color.argb(170, 20, 24, 40))
+        gyroBtn.setOnClickListener { toggleGyro() }
+        g.addView(gyroBtn, FrameLayout.LayoutParams(dp(150), dp(44), Gravity.TOP or Gravity.END).apply {
+            setMargins(0, dp(62), dp(16), 0)
+        })
+
+        val reloadBtn = flatBtn("RELOAD", Color.argb(170, 20, 24, 40))
+        reloadBtn.setOnClickListener { if (inGame && alive) guns[weapon].reload() }
+        g.addView(reloadBtn, FrameLayout.LayoutParams(dp(96), dp(44), Gravity.BOTTOM or Gravity.END).apply {
+            setMargins(0, 0, dp(40), dp(160))
+        })
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        guns = weapons.map { w ->
+            GunController(this, gunConfigFor(w)).also { g -> g.onShot = { dx, dy -> onGunShot(dx, dy) } }
+        }
+        gyro = GyroAim(this)
+        gyro.onAimDelta = { dx, dy ->
+            if (inGame && alive) {
+                val limX = overlay.width * 0.3f
+                val limY = overlay.height * 0.3f
+                gyroX = (gyroX + dx).coerceIn(-limX, limX)
+                gyroY = (gyroY + dy).coerceIn(-limY, limY)
+            }
+        }
         if (Build.VERSION.SDK_INT >= 28) {
             val lp = window.attributes
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -471,6 +531,7 @@ class MainActivity : ComponentActivity() {
         lobbyRoot.visibility = View.VISIBLE
 
         startNet()
+        startFrameLoop()
         handler.post(object : Runnable {
             override fun run() {
                 loop()
@@ -512,6 +573,10 @@ class MainActivity : ComponentActivity() {
         alive = true
         kills = 0
         deaths = 0
+        guns.forEach { it.refill() }
+        gyroX = 0f
+        gyroY = 0f
+        if (gyroOn) gyro.start()
         lobbyRoot.visibility = View.GONE
         previewView.visibility = View.VISIBLE
         overlay.visibility = View.VISIBLE
@@ -592,24 +657,108 @@ class MainActivity : ComponentActivity() {
         targetId = ids[(i + 1) % ids.size]
     }
 
-    private fun tryFire() {
-        if (!inGame) return
+    private fun gunConfigFor(w: Weapon): GunController.Config {
+        val rpm = (60000L / w.cdMs).toInt().coerceAtLeast(1)
+        return when (w.name) {
+            "Pistol" -> GunController.Config(
+                fireRateRpm = rpm, magSize = 12, reloadMs = 1400, fullAuto = w.auto,
+                baseSpreadPx = 3f, spreadPerShotPx = 6f, maxSpreadPx = 30f, spreadRecoverPerSec = 60f,
+                recoilUpPx = 22f, recoilSidePx = 5f, recoilRecoverPerSec = 110f
+            )
+            "Rifle" -> GunController.Config(
+                fireRateRpm = rpm, magSize = 30, reloadMs = 2000, fullAuto = w.auto,
+                baseSpreadPx = 5f, spreadPerShotPx = 3f, maxSpreadPx = 45f, spreadRecoverPerSec = 70f,
+                recoilUpPx = 9f, recoilSidePx = 5f, recoilRecoverPerSec = 90f
+            )
+            else -> GunController.Config( // Shotgun
+                fireRateRpm = rpm, magSize = 6, reloadMs = 2600, fullAuto = w.auto,
+                baseSpreadPx = 18f, spreadPerShotPx = 10f, maxSpreadPx = 50f, spreadRecoverPerSec = 60f,
+                recoilUpPx = 40f, recoilSidePx = 10f, recoilRecoverPerSec = 100f
+            )
+        }
+    }
+
+    /** GunController se shot aaya: dx, dy = recoil + spread offset (720p-scale px). */
+    private fun onGunShot(dx: Float, dy: Float) {
+        if (!inGame || !alive) return
         val now = SystemClock.uptimeMillis()
         val w = weapons[weapon]
-        if (!alive || now < nextShot) return
-        nextShot = now + w.cdMs
         overlay.fireAt = now
-        vibrate(25)
         val b = lastBox
         val tgt = targetId
         if (b != null && tgt != null && now - lastBoxTime < 500) {
+            val sc = overlay.height / 720f
+            val pt = overlay.toImagePoint(gyroX + dx * sc, gyroY + dy * sc)
             val r = RectF(b)
             r.inset(-r.width() * w.margin, -r.height() * w.margin)
-            if (r.contains(lastW / 2f, lastH / 2f)) {
+            if (r.contains(pt.x, pt.y)) {
                 overlay.hitUntil = now + 150
                 send("HIT|$myId|$tgt|${w.dmg}")
             }
         }
+    }
+
+    private fun toggleGyro() {
+        gyroOn = !gyroOn
+        if (gyroOn) {
+            if (!gyro.start()) {
+                gyroOn = false
+                Toast.makeText(this, "Gyroscope sensor nahi mila", Toast.LENGTH_SHORT).show()
+            }
+        } else {
+            gyro.stop()
+            gyroX = 0f
+            gyroY = 0f
+        }
+        gyroBtn.text = if (gyroOn) "Gyro: ON" else "Gyro: OFF"
+    }
+
+    @Suppress("DEPRECATION")
+    private fun displayRotation(): Int = windowManager.defaultDisplay.rotation
+
+    /** ~60 FPS: recoil/spread recover, gyro recenter, crosshair redraw. */
+    private fun startFrameLoop() {
+        lastFrame = SystemClock.uptimeMillis()
+        handler.post(object : Runnable {
+            override fun run() {
+                if (inGame) {
+                    val now = SystemClock.uptimeMillis()
+                    val dt = ((now - lastFrame) / 1000f).coerceIn(0f, 0.1f)
+                    lastFrame = now
+                    guns.forEach { it.update() }
+                    gyro.displayRotation = displayRotation()
+                    // crosshair dheere centre ki taraf wapas aaye
+                    val back = 80f * dt
+                    gyroX = if (gyroX > back) gyroX - back else if (gyroX < -back) gyroX + back else 0f
+                    gyroY = if (gyroY > back) gyroY - back else if (gyroY < -back) gyroY + back else 0f
+                    syncAim()
+                }
+                if (running) handler.postDelayed(this, 16)
+            }
+        })
+    }
+
+    private fun syncAim() {
+        val sc = overlay.height / 720f
+        val g = guns[weapon]
+        overlay.aimX = gyroX + g.recoilX * sc
+        overlay.aimY = gyroY + g.recoilY * sc
+        overlay.spreadPx = g.currentSpread * sc
+        overlay.ammo = g.ammo
+        overlay.mag = g.magSize
+        overlay.reloading = g.isReloading
+        overlay.invalidate()
+    }
+
+    override fun onPause() {
+        gyro.stop()
+        guns.forEach { it.releaseTrigger() }
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (inGame && gyroOn) gyro.start()
     }
 
     private fun loop() {
@@ -626,7 +775,6 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        if (firing && weapons[weapon].auto) tryFire()
         if (targetId == null || !peers.containsKey(targetId!!)) targetId = peers.keys.sorted().firstOrNull()
 
         val b = lastBox
@@ -637,7 +785,8 @@ class MainActivity : ComponentActivity() {
             val r = RectF(b)
             val m = weapons[weapon].margin
             r.inset(-r.width() * m, -r.height() * m)
-            overlay.onTarget = r.contains(lastW / 2f, lastH / 2f)
+            val pt = overlay.toImagePoint(overlay.aimX, overlay.aimY)
+            overlay.onTarget = r.contains(pt.x, pt.y)
         } else {
             overlay.box = null
             overlay.onTarget = false
@@ -679,6 +828,7 @@ class MainActivity : ComponentActivity() {
                 if (hp <= 0) {
                     hp = 0
                     alive = false
+                    guns.forEach { it.releaseTrigger() }
                     deaths++
                     val killer = p[1]
                     peers[killer]?.let { it.kills++ }
@@ -687,6 +837,7 @@ class MainActivity : ComponentActivity() {
                     handler.postDelayed({
                         hp = 100
                         alive = true
+                        guns.forEach { it.refill() }
                         say("Go!")
                     }, 3000)
                 }
@@ -772,6 +923,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         running = false
+        gyro.stop()
+        guns.forEach { it.release() }
         try { socket?.close() } catch (_: Exception) {}
         detector.close()
         super.onDestroy()
