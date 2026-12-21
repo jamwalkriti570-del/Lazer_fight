@@ -11,6 +11,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Arrange files
+        run: |
+          rm -rf app
+          mkdir -p app/src/main/java/com/example/lasertag
+          cp app.gradle.kts app/build.gradle.kts
+          cp AndroidManifest.xml app/src/main/AndroidManifest.xml
+          cp MainActivity.kt app/src/main/java/com/example/lasertag/MainActivity.kt
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
