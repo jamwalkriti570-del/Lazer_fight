@@ -1,189 +1,165 @@
 package com.example.lasertag
 
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.SoundPool
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
-import android.os.VibratorManager
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.random.Random
 
 /**
- * Realistic gunshot system: fire rate, ammo, reload, recoil, spread, haptics, sound.
- * UI sirf callbacks sunta hai (flash dikhana, ammo text update, hit-test).
+ * Ek weapon ka logic: ammo, reload, fire-rate, spread aur recoil.
+ * MainActivity har frame update() call karti hai.
  */
-class GunController(
-    context: Context,
-    private val config: Config = Config(),
-    soundResId: Int? = null // R.raw.shot (optional). null = no sound
-) {
+class GunController(context: Context, private val cfg: Config) {
+
     data class Config(
-        val fireRateRpm: Int = 600,        // rounds per minute
-        val magSize: Int = 30,
-        val reloadMs: Long = 1800,
-        val fullAuto: Boolean = true,
-        val baseSpreadPx: Float = 6f,      // standing spread
-        val spreadPerShotPx: Float = 4f,   // spread badhta hai lagatar firing me
-        val maxSpreadPx: Float = 60f,
-        val spreadRecoverPerSec: Float = 80f,
-        val recoilUpPx: Float = 14f,       // har shot par crosshair upar
-        val recoilSidePx: Float = 4f,      // random left/right
-        val recoilRecoverPerSec: Float = 120f
+        val fireRateRpm: Int,
+        val magSize: Int,
+        val reloadMs: Long,
+        val fullAuto: Boolean,
+        val baseSpreadPx: Float,
+        val spreadPerShotPx: Float,
+        val maxSpreadPx: Float,
+        val spreadRecoverPerSec: Float,
+        val recoilUpPx: Float,
+        val recoilSidePx: Float,
+        val recoilRecoverPerSec: Float
     )
 
-    /** dx, dy = final aim offset (pixels) jahan bullet gayi, crosshair centre se. */
-    var onShot: ((dx: Float, dy: Float) -> Unit)? = null
-    var onAmmoChanged: ((ammo: Int, mag: Int) -> Unit)? = null
-    var onReloadStart: (() -> Unit)? = null
-    var onReloadEnd: (() -> Unit)? = null
-    var onEmpty: (() -> Unit)? = null
+    /** Shot nikalne par call hota hai: dx, dy = recoil + spread offset (720p-scale px). */
+    var onShot: ((Float, Float) -> Unit)? = null
 
-    /** Recoil ki wajah se crosshair kitna hila hai (UI me crosshair isse shift karo). */
-    var recoilX = 0f; private set
-    var recoilY = 0f; private set
-    var currentSpread = config.baseSpreadPx; private set
+    var ammo: Int = cfg.magSize
+        private set
+    val magSize: Int get() = cfg.magSize
+    var isReloading: Boolean = false
+        private set
 
-    var ammo = config.magSize; private set
-    val magSize: Int get() = config.magSize
-    var isReloading = false; private set
+    /** Crosshair ka offset (up = negative Y). */
+    var recoilX = 0f
+        private set
+    var recoilY = 0f
+        private set
+    var currentSpread: Float = cfg.baseSpreadPx
+        private set
 
-    private val handler = Handler(Looper.getMainLooper())
-    private val shotIntervalMs = 60_000L / config.fireRateRpm
+    private val intervalMs: Long = (60000L / max(1, cfg.fireRateRpm)).coerceAtLeast(1L)
     private var triggerHeld = false
     private var lastShotAt = 0L
-    private var lastTick = System.nanoTime()
+    private var reloadEndsAt = 0L
+    private var lastUpdate = SystemClock.uptimeMillis()
 
-    private val vibrator: Vibrator? = if (Build.VERSION.SDK_INT >= 31) {
-        (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager)?.defaultVibrator
-    } else {
-        @Suppress("DEPRECATION") context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-    }
-
-    private var soundPool: SoundPool? = null
-    private var soundId = 0
-
-    init {
-        if (soundResId != null) {
-            soundPool = SoundPool.Builder()
-                .setMaxStreams(4)
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_GAME)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
-                ).build()
-            soundId = soundPool!!.load(context, soundResId, 1)
-        }
-    }
-
-    private val fireLoop = object : Runnable {
-        override fun run() {
-            if (!triggerHeld) return
-            fireOnce()
-            if (config.fullAuto && triggerHeld && !isReloading) {
-                handler.postDelayed(this, shotIntervalMs)
-            }
-        }
-    }
+    @Suppress("DEPRECATION")
+    private val vibrator: Vibrator? =
+        try { context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator } catch (e: Exception) { null }
 
     fun pressTrigger() {
         triggerHeld = true
-        handler.removeCallbacks(fireLoop)
-        handler.post(fireLoop)
+        tryFire()
     }
 
     fun releaseTrigger() {
         triggerHeld = false
-        handler.removeCallbacks(fireLoop)
     }
 
     fun reload() {
-        if (isReloading || ammo == config.magSize) return
+        if (isReloading || ammo >= cfg.magSize) return
         isReloading = true
-        releaseTrigger()
-        onReloadStart?.invoke()
-        handler.postDelayed({
-            ammo = config.magSize
-            isReloading = false
-            onAmmoChanged?.invoke(ammo, config.magSize)
-            onReloadEnd?.invoke()
-        }, config.reloadMs)
+        reloadEndsAt = SystemClock.uptimeMillis() + cfg.reloadMs
     }
 
-    /** Respawn / nayi game par magazine turant full. */
+    /** Naya game shuru hone par: full mag, recoil/spread reset. */
     fun refill() {
-        ammo = config.magSize
+        ammo = cfg.magSize
         isReloading = false
-        recoilX = 0f; recoilY = 0f
-        currentSpread = config.baseSpreadPx
-        onAmmoChanged?.invoke(ammo, config.magSize)
+        triggerHeld = false
+        recoilX = 0f
+        recoilY = 0f
+        currentSpread = cfg.baseSpreadPx
     }
 
-    /** Har frame (ya ~60Hz) call karo, recoil/spread wapas normal karne ke liye. */
+    fun release() {
+        triggerHeld = false
+        onShot = null
+    }
+
+    /** ~60 FPS par call karo. */
     fun update() {
-        val now = System.nanoTime()
-        val dt = ((now - lastTick) / 1_000_000_000f).coerceAtMost(0.1f)
-        lastTick = now
+        val now = SystemClock.uptimeMillis()
+        val dt = ((now - lastUpdate) / 1000f).coerceIn(0f, 0.1f)
+        lastUpdate = now
 
-        currentSpread = (currentSpread - config.spreadRecoverPerSec * dt)
-            .coerceAtLeast(config.baseSpreadPx)
+        // reload khatam?
+        if (isReloading && now >= reloadEndsAt) {
+            isReloading = false
+            ammo = cfg.magSize
+        }
 
-        val rec = config.recoilRecoverPerSec * dt
-        recoilY = approachZero(recoilY, rec)
-        recoilX = approachZero(recoilX, rec)
+        // recoil wapas centre
+        val rec = cfg.recoilRecoverPerSec * dt
+        recoilX = towardZero(recoilX, rec)
+        recoilY = towardZero(recoilY, rec)
+
+        // spread wapas base
+        currentSpread = max(cfg.baseSpreadPx, currentSpread - cfg.spreadRecoverPerSec * dt)
+
+        // full-auto: trigger dabaye rakhne par lagatar fire
+        if (cfg.fullAuto && triggerHeld) tryFire()
     }
 
-    private fun fireOnce() {
-        val now = System.currentTimeMillis()
-        if (isReloading || now - lastShotAt < shotIntervalMs - 5) return
+    private fun tryFire() {
+        val now = SystemClock.uptimeMillis()
+        if (isReloading) return
         if (ammo <= 0) {
-            onEmpty?.invoke()
-            releaseTrigger()
-            reload() // auto reload
+            reload()
             return
         }
+        if (now - lastShotAt < intervalMs) return
         lastShotAt = now
         ammo--
 
-        // spread: random point circle ke andar
-        val angle = Random.nextFloat() * (2f * Math.PI.toFloat())
-        val radius = Random.nextFloat() * currentSpread
-        val dx = recoilX + kotlin.math.cos(angle) * radius
-        val dy = recoilY + kotlin.math.sin(angle) * radius
+        // spread circle ke andar random point
+        val angle = Random.nextFloat() * 2f * PI.toFloat()
+        val r = sqrt(Random.nextFloat()) * currentSpread
+        val shotDx = recoilX + cos(angle) * r
+        val shotDy = recoilY + sin(angle) * r
 
-        // recoil: crosshair upar + thoda side
-        recoilY -= config.recoilUpPx
-        recoilX += (Random.nextFloat() * 2f - 1f) * config.recoilSidePx
-        currentSpread = (currentSpread + config.spreadPerShotPx).coerceAtMost(config.maxSpreadPx)
+        // recoil kick (upar + thoda side) aur spread badhao
+        recoilY = max(-cfg.recoilUpPx * 6f, recoilY - cfg.recoilUpPx)
+        val side = (Random.nextFloat() * 2f - 1f) * cfg.recoilSidePx
+        recoilX = (recoilX + side).coerceIn(-cfg.recoilSidePx * 6f, cfg.recoilSidePx * 6f)
+        currentSpread = min(cfg.maxSpreadPx, currentSpread + cfg.spreadPerShotPx)
 
-        playFeedback()
-        onShot?.invoke(dx, dy)
-        onAmmoChanged?.invoke(ammo, config.magSize)
+        buzz()
+        onShot?.invoke(shotDx, shotDy)
+
+        if (ammo <= 0) reload()
     }
 
-    private fun playFeedback() {
-        soundPool?.play(soundId, 1f, 1f, 1, 0, 0.97f + Random.nextFloat() * 0.06f) // halka pitch variation
-        vibrator?.let {
-            if (Build.VERSION.SDK_INT >= 26) {
-                it.vibrate(VibrationEffect.createOneShot(25, 200))
-            } else {
-                @Suppress("DEPRECATION") it.vibrate(25)
-            }
-        }
-    }
-
-    private fun approachZero(v: Float, step: Float): Float = when {
+    private fun towardZero(v: Float, step: Float): Float = when {
         v > step -> v - step
         v < -step -> v + step
         else -> 0f
     }
 
-    fun release() {
-        releaseTrigger()
-        handler.removeCallbacksAndMessages(null)
-        soundPool?.release()
-        soundPool = null
+    @Suppress("DEPRECATION")
+    private fun buzz() {
+        try {
+            val v = vibrator ?: return
+            if (Build.VERSION.SDK_INT >= 26) {
+                v.vibrate(VibrationEffect.createOneShot(15, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                v.vibrate(15)
+            }
+        } catch (e: Exception) {
+            // vibrate permission na ho to ignore
+        }
     }
 }

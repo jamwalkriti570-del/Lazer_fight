@@ -494,10 +494,10 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         guns = weapons.map { w ->
-            GunController(this, gunConfigFor(w)).also { g -> g.onShot = { dx, dy -> onGunShot(dx, dy) } }
+            GunController(this, gunConfigFor(w)).also { g -> g.onShot = { dx: Float, dy: Float -> onGunShot(dx, dy) } }
         }
         gyro = GyroAim(this)
-        gyro.onAimDelta = { dx, dy ->
+        gyro.onAimDelta = { dx: Float, dy: Float ->
             if (inGame && alive) {
                 val limX = overlay.width * 0.3f
                 val limY = overlay.height * 0.3f

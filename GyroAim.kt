@@ -8,76 +8,65 @@ import android.hardware.SensorManager
 import android.view.Surface
 
 /**
- * Gyro aiming: phone ghumao to crosshair offset move kare.
- * onAimDelta(dx, dy) raw pixels me deta hai.
- * displayRotation: Surface.ROTATION_0/90/180/270 (screen orientation), taaki landscape me
- * dono directions sahi rahein.
+ * Gyroscope se crosshair hilata hai. Phone ghumao -> onAimDelta(dx, dy) (view px).
  */
 class GyroAim(context: Context) : SensorEventListener {
 
-    var enabled = false
-        private set
+    /** Crosshair ko kitna hilana hai (px). */
+    var onAimDelta: ((Float, Float) -> Unit)? = null
 
-    /** Pixels per radian. 500-1000 achha range hai. */
-    var sensitivity = 700f
+    /** MainActivity har frame set karti hai (Surface.ROTATION_*). */
+    var displayRotation: Int = Surface.ROTATION_0
 
-    /** 0 = no smoothing, 0.9 = bahut smooth. */
-    var smoothing = 0.35f
-
-    var displayRotation = Surface.ROTATION_90
-
-    var onAimDelta: ((dx: Float, dy: Float) -> Unit)? = null
+    /** Pixels per radian. Zyada = tez crosshair. */
+    var sensitivity: Float = 700f
 
     private val sm = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
     private val gyro: Sensor? = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
-
+    private var running = false
     private var lastTs = 0L
-    private var fx = 0f
-    private var fy = 0f
 
-    val isAvailable get() = gyro != null
-
+    /** Sensor chalu karo. Gyroscope na ho to false. */
     fun start(): Boolean {
-        if (enabled) return true
-        if (gyro == null) return false
+        val s = gyro ?: return false
+        if (running) return true
         lastTs = 0L
-        fx = 0f; fy = 0f
-        sm.registerListener(this, gyro, SensorManager.SENSOR_DELAY_GAME)
-        enabled = true
-        return true
+        running = sm.registerListener(this, s, SensorManager.SENSOR_DELAY_GAME)
+        return running
     }
 
     fun stop() {
-        if (!enabled) return
+        if (!running) return
         sm.unregisterListener(this)
-        enabled = false
+        running = false
+        lastTs = 0L
     }
 
     override fun onSensorChanged(e: SensorEvent) {
-        if (lastTs == 0L) { lastTs = e.timestamp; return }
-        val dt = (e.timestamp - lastTs) / 1_000_000_000f
+        if (lastTs == 0L) {
+            lastTs = e.timestamp
+            return
+        }
+        val dt = ((e.timestamp - lastTs) * 1e-9f).coerceIn(0f, 0.1f)
         lastTs = e.timestamp
 
-        // Device axes (natural portrait): v0 = x (right), v1 = y (up), rad/s
-        var v0 = e.values[0]
-        var v1 = e.values[1]
-        if (kotlin.math.abs(v0) < 0.01f) v0 = 0f   // deadzone: sensor noise
-        if (kotlin.math.abs(v1) < 0.01f) v1 = 0f
+        val wx = e.values[0]
+        val wy = e.values[1]
 
-        // Phone right turn -> crosshair right, phone upar -> crosshair upar (screen y neeche badhta hai)
-        val rawDx: Float
-        val rawDy: Float
+        // device axes ko screen axes me badlo (display rotation ke hisaab se)
+        val sx: Float
+        val sy: Float
         when (displayRotation) {
-            Surface.ROTATION_0 -> { rawDx = -v1; rawDy = -v0 }
-            Surface.ROTATION_90 -> { rawDx = -v0; rawDy = v1 }
-            Surface.ROTATION_180 -> { rawDx = v1; rawDy = v0 }
-            else -> { rawDx = v0; rawDy = -v1 } // ROTATION_270
+            Surface.ROTATION_90 -> { sx = -wy; sy = wx }
+            Surface.ROTATION_180 -> { sx = -wx; sy = -wy }
+            Surface.ROTATION_270 -> { sx = wy; sy = -wx }
+            else -> { sx = wx; sy = wy }
         }
 
-        fx = fx * smoothing + rawDx * dt * sensitivity * (1f - smoothing)
-        fy = fy * smoothing + rawDy * dt * sensitivity * (1f - smoothing)
-
-        onAimDelta?.invoke(fx, fy)
+        // left mudo -> crosshair left, upar dekho -> crosshair up
+        val dx = -sy * dt * sensitivity
+        val dy = sx * dt * sensitivity
+        onAimDelta?.invoke(dx, dy)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
