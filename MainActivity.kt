@@ -176,6 +176,18 @@ class Fx {
 /** Draws crosshair, detected-person box, drones, gun, HP bar, scoreboard and hit effects on top of the camera. */
 class Overlay(ctx: Context) : View(ctx) {
     val fx = Fx()
+    var camX = 0f   // phone kitna ghuma (px)
+    var camY = 0f
+    var focal = 1f  // px per radian
+
+    /** Drone ki world position -> screen. 360 degree ghumne par wahi drone wapas dikhta hai. */
+    fun screenX(d: Drone): Float {
+        val period = 6.283185f * focal
+        var rel = d.x * width - camX - width / 2f
+        rel -= period * Math.round(rel / period)
+        return width / 2f + rel
+    }
+    fun screenY(d: Drone): Float = d.y * height - camY
     var muzzleX = 0f
     var muzzleY0 = 0f
     var box: RectF? = null
@@ -348,8 +360,16 @@ class Overlay(ctx: Context) : View(ctx) {
     private fun drawDrones(c: Canvas, w: Float, h: Float, now: Long) {
         for (d in drones) {
             val r = d.size * h * 0.5f
-            val cx = d.x * w
-            val cy = d.y * h + sin(now / 260f + d.phase) * r * 0.12f
+            val cx = screenX(d)
+            val cy = screenY(d) + sin(now / 260f + d.phase) * r * 0.12f
+            if (cx < -r || cx > w + r || cy < -r || cy > h + r) { // screen ke bahar: kinare par red dot
+                if (d.deadAt == 0L) {
+                    p.style = Paint.Style.FILL
+                    p.color = Color.RED
+                    c.drawCircle(cx.coerceIn(16f, w - 16f), cy.coerceIn(16f, h - 16f), 12f, p)
+                }
+                continue
+            }
 
             if (d.deadAt != 0L) { // explosion
                 val t = ((now - d.deadAt) / 300f).coerceIn(0f, 1f)
@@ -437,17 +457,6 @@ class Overlay(ctx: Context) : View(ctx) {
         val s = h / 720f
         val now = SystemClock.uptimeMillis()
 
-        box?.let { b ->
-            // camera image is shown with "fill center": scale and crop to the view
-            val k = maxOf(w / imgW, h / imgH)
-            val dx = (w - imgW * k) / 2f
-            val dy = (h - imgH * k) / 2f
-            p.style = Paint.Style.STROKE
-            p.strokeWidth = 5f
-            p.color = if (onTarget) Color.GREEN else Color.YELLOW
-            c.drawRect(b.left * k + dx, b.top * k + dy, b.right * k + dx, b.bottom * k + dy, p)
-        }
-
         c.save()
         val k2 = fx.shake * s
         c.translate((Random.nextFloat() - 0.5f) * k2, (Random.nextFloat() - 0.5f) * k2)
@@ -460,7 +469,7 @@ class Overlay(ctx: Context) : View(ctx) {
         val cy = h / 2f
         p.style = Paint.Style.STROKE
         p.strokeWidth = 4f
-        p.color = if (now < hitUntil) Color.RED else Color.WHITE
+        p.color = if (now < hitUntil) Color.YELLOW else if (onTarget) Color.RED else Color.WHITE
         val hx = cx + aimX
         val hy = cy + aimY
         c.drawCircle(hx, hy, maxOf(36f * s, spreadPx), p)
@@ -847,11 +856,9 @@ class MainActivity : ComponentActivity() {
         }
         gyro = GyroAim(this)
         gyro.onAimDelta = { dx: Float, dy: Float ->
-            if (inGame && alive) {
-                val limX = overlay.width * 0.3f
-                val limY = overlay.height * 0.3f
-                gyroX = (gyroX + dx).coerceIn(-limX, limX)
-                gyroY = (gyroY + dy).coerceIn(-limY, limY)
+            if (inGame) {
+                overlay.camX += dx
+                overlay.camY = (overlay.camY + dy).coerceIn(-overlay.focal * 1.4f, overlay.focal * 1.4f)
             }
         }
         if (Build.VERSION.SDK_INT >= 28) {
@@ -945,6 +952,10 @@ class MainActivity : ComponentActivity() {
         guns.forEach { it.refill() }
         gyroX = 0f
         gyroY = 0f
+        overlay.camX = 0f
+        overlay.camY = 0f
+        gyroOn = true
+        gyroBtn.visibility = View.GONE
         lastBox = null
         trackBox = null
         targetId = null
@@ -957,7 +968,7 @@ class MainActivity : ComponentActivity() {
         overlay.box = null
         overlay.teamColor = if (mode == MODE_TEAM) (if (myTeam == 0) TEAM_RED else TEAM_BLUE) else 0
         targetBtn.visibility = if (mode == MODE_DRONE) View.GONE else View.VISIBLE
-        if (gyroOn) gyro.start()
+        if (!gyro.start()) Toast.makeText(this, "Gyroscope nahi mila", Toast.LENGTH_LONG).show()
         lobbyRoot.visibility = View.GONE
         previewView.visibility = View.VISIBLE
         overlay.visibility = View.VISIBLE
@@ -1099,7 +1110,19 @@ class MainActivity : ComponentActivity() {
     /** Overlay ko box + "target par hai ya nahi" batata hai (har frame). */
     private fun syncBox() {
         val b = trackBox
-        if (mode == MODE_DRONE || b == null) {
+        if (mode == MODE_DRONE) {
+            overlay.box = null
+            val px = overlay.width / 2f + overlay.aimX
+            val py = overlay.height / 2f + overlay.aimY
+            overlay.onTarget = drones.any { d ->
+                val rr = d.size * overlay.height * 0.5f * 1.15f
+                val ex = px - overlay.screenX(d)
+                val ey = py - overlay.screenY(d)
+                !d.falling && d.deadAt == 0L && ex * ex + ey * ey <= rr * rr
+            }
+            return
+        }
+        if (b == null) {
             overlay.box = null
             overlay.onTarget = false
             return
@@ -1231,8 +1254,8 @@ class MainActivity : ComponentActivity() {
         for (d in drones) {
             if (d.deadAt != 0L || d.falling) continue
             val r = d.size * oh * 0.5f * 1.15f * (1f + w.margin)
-            val ddx = px - d.x * ow
-            val ddy = py - d.y * oh
+            val ddx = px - overlay.screenX(d)
+            val ddy = py - overlay.screenY(d)
             val dist2 = ddx * ddx + ddy * ddy
             if (dist2 <= r * r && dist2 < bestD) {
                 best = d
@@ -1244,8 +1267,8 @@ class MainActivity : ComponentActivity() {
         // knockback: goli ki disha me dhakka, bhaari drone kam hilta hai
         val mass = if (d.kind == 2) 3f else 1f
         val imp = dmg / 25f / mass
-        d.vx += ((d.x * ow - px) / (d.size * oh)) * 0.5f * imp
-        d.vy += ((d.y * oh - py) / (d.size * oh)) * 0.5f * imp - 0.12f * imp
+        d.vx += ((overlay.screenX(d) - px) / (d.size * oh)) * 0.5f * imp
+        d.vy += ((overlay.screenY(d) - py) / (d.size * oh)) * 0.5f * imp - 0.12f * imp
         overlay.fx.sparks(px, py, 8, oh / 720f, Color.rgb(255, 200, 80))
         d.hitUntil = now + 120
         overlay.hitUntil = now + 150
@@ -1289,7 +1312,7 @@ class MainActivity : ComponentActivity() {
             }
             val ang = Random.nextFloat() * 2f * PI.toFloat()
             val d = Drone(
-                0.15f + Random.nextFloat() * 0.7f,
+                -0.5f + Random.nextFloat() * 2.0f,
                 0.22f + Random.nextFloat() * 0.45f,
                 cos(ang) * spd,
                 sin(ang) * spd * 0.6f,
@@ -1339,7 +1362,7 @@ class MainActivity : ComponentActivity() {
                 if (d.y >= 0.88f) {
                     d.falling = false
                     d.deadAt = now
-                    overlay.fx.sparks(d.x * overlay.width, d.y * overlay.height, 30,
+                    overlay.fx.sparks(overlay.screenX(d), overlay.screenY(d), 30,
                         overlay.height / 720f, Color.rgb(255, 160, 40))
                     overlay.fx.shake = 18f
                     vibrate(40)
@@ -1362,12 +1385,12 @@ class MainActivity : ComponentActivity() {
             }
             d.x += d.vx * dt
             d.y += d.vy * dt
-            if (d.x < 0.10f) {
-                d.x = 0.10f
+            if (d.x < -0.6f) {
+                d.x = -0.6f
                 d.vx = abs(d.vx) * 0.8f
                 d.tvx = abs(d.tvx)
-            } else if (d.x > 0.90f) {
-                d.x = 0.90f
+            } else if (d.x > 1.6f) {
+                d.x = 1.6f
                 d.vx = -abs(d.vx) * 0.8f
                 d.tvx = -abs(d.tvx)
             }
@@ -1441,6 +1464,9 @@ class MainActivity : ComponentActivity() {
                     lastFrame = now
                     guns.forEach { it.update() }
                     gyro.displayRotation = displayRotation()
+                    // ~65 degree camera field of view ke hisaab se
+                    overlay.focal = max(1f, overlay.width * 0.78f)
+                    gyro.sensitivity = overlay.focal
                     // crosshair dheere centre ki taraf wapas aaye
                     val back = 80f * dt
                     gyroX = if (gyroX > back) gyroX - back else if (gyroX < -back) gyroX + back else 0f
