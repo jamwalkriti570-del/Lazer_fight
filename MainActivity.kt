@@ -107,10 +107,77 @@ class Drone(
     var turnAt: Long = 0L
     var nextShotAt: Long = 0L
     var chargeUntil: Long = 0L
+    var tvx = vx           // target velocity (inertia ke liye)
+    var tvy = vy
+    var falling = false
+    var angle = 0f
+    var spin = 0f
+}
+
+/** Visual physics: sparks, shells (gravity + bounce), tracers, screen shake. Main thread only. */
+class Fx {
+    private class Bit(var x: Float, var y: Float, var vx: Float, var vy: Float, var life: Float,
+                      val max: Float, val size: Float, val color: Int, val kind: Int)
+    private val bits = ArrayList<Bit>()
+    private val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    var shake = 0f
+
+    fun clear() { bits.clear(); shake = 0f }
+
+    private fun add(b: Bit) { if (bits.size > 250) bits.removeAt(0); bits.add(b) }
+
+    fun sparks(x: Float, y: Float, n: Int, s: Float, color: Int) {
+        repeat(n) {
+            val a = Random.nextFloat() * 6.283f
+            val v = (150f + Random.nextFloat() * 450f) * s
+            add(Bit(x, y, cos(a) * v, sin(a) * v, 0.5f, 0.5f, 4f * s, color, 0))
+        }
+    }
+
+    fun shell(x: Float, y: Float, s: Float) = add(Bit(x, y, (220f + Random.nextFloat() * 160f) * s,
+        -(380f + Random.nextFloat() * 180f) * s, 1.4f, 1.4f, 8f * s, Color.rgb(212, 170, 60), 1))
+
+    /** vx, vy yahan tracer ka end point hai */
+    fun tracer(x: Float, y: Float, ex: Float, ey: Float, s: Float) =
+        add(Bit(x, y, ex, ey, 0.08f, 0.08f, 4f * s, Color.rgb(255, 230, 140), 2))
+
+    fun update(dt: Float, h: Float) {
+        shake *= exp(-dt * 12f)
+        val g = 1400f * h / 720f
+        val it = bits.iterator()
+        while (it.hasNext()) {
+            val b = it.next()
+            b.life -= dt
+            if (b.life <= 0f) { it.remove(); continue }
+            if (b.kind == 2) continue
+            b.vy += g * dt
+            b.vx *= exp(-dt * 1.5f)
+            b.x += b.vx * dt
+            b.y += b.vy * dt
+            val floor = h * 0.95f
+            if (b.kind == 1 && b.y > floor) { b.y = floor; b.vy = -b.vy * 0.45f; b.vx *= 0.7f }
+        }
+    }
+
+    fun draw(c: Canvas) {
+        for (b in bits) {
+            p.color = b.color
+            p.alpha = (255 * (b.life / b.max).coerceIn(0f, 1f)).toInt()
+            p.strokeWidth = b.size
+            when (b.kind) {
+                1 -> c.drawRect(b.x - b.size, b.y - b.size / 2f, b.x + b.size, b.y + b.size / 2f, p)
+                2 -> c.drawLine(b.x, b.y, b.vx, b.vy, p)
+                else -> c.drawLine(b.x, b.y, b.x - b.vx * 0.025f, b.y - b.vy * 0.025f, p)
+            }
+        }
+    }
 }
 
 /** Draws crosshair, detected-person box, drones, gun, HP bar, scoreboard and hit effects on top of the camera. */
 class Overlay(ctx: Context) : View(ctx) {
+    val fx = Fx()
+    var muzzleX = 0f
+    var muzzleY0 = 0f
     var box: RectF? = null
     var imgW = 1
     var imgH = 1
@@ -270,6 +337,8 @@ class Overlay(ctx: Context) : View(ctx) {
             p.style = Paint.Style.FILL
             p.color = cFlash
             val fy = if (flashSet) flashY else by + (muzzleY - 14f) * s
+            muzzleX = flashX
+            muzzleY0 = fy
             c.drawCircle(flashX, fy, 30f * s, p)
             p.color = Color.WHITE
             c.drawCircle(flashX, fy, 14f * s, p)
@@ -301,6 +370,9 @@ class Overlay(ctx: Context) : View(ctx) {
                     else -> cDroneBody
                 }
             }
+
+            c.save()
+            c.rotate(d.angle, cx, cy)
 
             // arms (X shape)
             val ax = r
@@ -355,6 +427,7 @@ class Overlay(ctx: Context) : View(ctx) {
             p.color = Color.GREEN
             val frac = d.hp.coerceAtLeast(0).toFloat() / d.maxHp.toFloat()
             c.drawRect(cx - bw / 2f, byy, cx - bw / 2f + bw * frac, byy + 5f, p)
+            c.restore()
         }
     }
 
@@ -375,7 +448,12 @@ class Overlay(ctx: Context) : View(ctx) {
             c.drawRect(b.left * k + dx, b.top * k + dy, b.right * k + dx, b.bottom * k + dy, p)
         }
 
+        c.save()
+        val k2 = fx.shake * s
+        c.translate((Random.nextFloat() - 0.5f) * k2, (Random.nextFloat() - 0.5f) * k2)
         drawDrones(c, w, h, now)
+        fx.draw(c)
+        c.restore()
 
         // crosshair
         val cx = w / 2f
@@ -871,6 +949,7 @@ class MainActivity : ComponentActivity() {
         trackBox = null
         targetId = null
         drones.clear()
+        overlay.fx.clear()
         wave = 0
         score = 0
         waveSpawnAt = 0L
@@ -1095,29 +1174,52 @@ class MainActivity : ComponentActivity() {
         val now = SystemClock.uptimeMillis()
         val w = weapons[weapon]
         overlay.fireAt = now
-        if (mode == MODE_DRONE) {
-            shootDrones(dx, dy, now)
-            return
-        }
-        val b = trackBox
+        val sc = overlay.height / 720f
+        val shotgun = w.name == "Shotgun"
+        overlay.fx.shake = if (shotgun) 22f else if (w.auto) 6f else 10f
+        overlay.fx.shell(overlay.width * 0.66f, overlay.height * 0.78f, sc)
+        val mx = if (overlay.muzzleX > 0f) overlay.muzzleX else overlay.width * 0.55f
+        val my = if (overlay.muzzleY0 > 0f) overlay.muzzleY0 else overlay.height * 0.7f
+
+        var total = 0
+        var head = false
         val tgt = targetId
-        if (b != null && tgt != null) {
-            val sc = overlay.height / 720f
-            val pt = overlay.toImagePoint(gyroX + dx * sc, gyroY + dy * sc)
-            tmpR.set(b)
-            tmpR.inset(-tmpR.width() * w.margin, -tmpR.height() * w.margin)
-            if (tmpR.contains(pt.x, pt.y)) {
-                val head = pt.y < b.top + b.height() * 0.25f
-                val dmg = if (head) w.dmg * 3 / 2 else w.dmg
-                overlay.hitUntil = now + 150
-                if (head) say("HEADSHOT!")
-                send("HIT|$myId|$tgt|$dmg")
+        repeat(if (shotgun) 7 else 1) { i ->
+            // pehla pellet centre me, baaki circle me bikhre hue
+            val ang = Random.nextFloat() * 6.283f
+            val rad = if (i == 0) 0f else sqrt(Random.nextFloat()) * 55f
+            val ox = dx + cos(ang) * rad
+            val oy = dy + sin(ang) * rad
+            val dmg = if (shotgun) w.dmg / 5 else w.dmg
+            overlay.fx.tracer(mx, my, overlay.width / 2f + gyroX + ox * sc,
+                overlay.height / 2f + gyroY + oy * sc, sc)
+            if (mode == MODE_DRONE) {
+                shootDrones(ox, oy, dmg, now)
+            } else {
+                val b = trackBox
+                if (b != null && tgt != null) {
+                    val pt = overlay.toImagePoint(gyroX + ox * sc, gyroY + oy * sc)
+                    tmpR.set(b)
+                    tmpR.inset(-tmpR.width() * w.margin, -tmpR.height() * w.margin)
+                    if (tmpR.contains(pt.x, pt.y)) {
+                        val hs = pt.y < b.top + b.height() * 0.25f
+                        if (hs) head = true
+                        total += if (hs) dmg * 3 / 2 else dmg
+                        overlay.fx.sparks(overlay.width / 2f + gyroX + ox * sc,
+                            overlay.height / 2f + gyroY + oy * sc, 6, sc, Color.rgb(255, 90, 90))
+                    }
+                }
             }
+        }
+        if (total > 0 && tgt != null) {
+            overlay.hitUntil = now + 150
+            if (head) say("HEADSHOT!")
+            send("HIT|$myId|$tgt|$total")
         }
     }
 
     // ------------------------------------------------------------ drone mode
-    private fun shootDrones(dx: Float, dy: Float, now: Long) {
+    private fun shootDrones(dx: Float, dy: Float, dmg: Int, now: Long) {
         val sc = overlay.height / 720f
         val ow = overlay.width.toFloat()
         val oh = overlay.height.toFloat()
@@ -1127,7 +1229,7 @@ class MainActivity : ComponentActivity() {
         var best: Drone? = null
         var bestD = Float.MAX_VALUE
         for (d in drones) {
-            if (d.deadAt != 0L) continue
+            if (d.deadAt != 0L || d.falling) continue
             val r = d.size * oh * 0.5f * 1.15f * (1f + w.margin)
             val ddx = px - d.x * ow
             val ddy = py - d.y * oh
@@ -1138,11 +1240,19 @@ class MainActivity : ComponentActivity() {
             }
         }
         val d = best ?: return
-        d.hp -= w.dmg
+        d.hp -= dmg
+        // knockback: goli ki disha me dhakka, bhaari drone kam hilta hai
+        val mass = if (d.kind == 2) 3f else 1f
+        val imp = dmg / 25f / mass
+        d.vx += ((d.x * ow - px) / (d.size * oh)) * 0.5f * imp
+        d.vy += ((d.y * oh - py) / (d.size * oh)) * 0.5f * imp - 0.12f * imp
+        overlay.fx.sparks(px, py, 8, oh / 720f, Color.rgb(255, 200, 80))
         d.hitUntil = now + 120
         overlay.hitUntil = now + 150
         if (d.hp <= 0) {
-            d.deadAt = now
+            d.falling = true
+            d.chargeUntil = 0L
+            d.spin = (if (Random.nextBoolean()) 1f else -1f) * (240f + Random.nextFloat() * 300f)
             kills++
             score += when (d.kind) {
                 1 -> 15
@@ -1221,27 +1331,59 @@ class MainActivity : ComponentActivity() {
         var living = 0
         for (d in drones) {
             if (d.deadAt != 0L) continue
+            if (d.falling) { // gravity se girega, zameen par phatega
+                d.vy += 1.6f * dt
+                d.x += d.vx * dt
+                d.y += d.vy * dt
+                d.angle += d.spin * dt
+                if (d.y >= 0.88f) {
+                    d.falling = false
+                    d.deadAt = now
+                    overlay.fx.sparks(d.x * overlay.width, d.y * overlay.height, 30,
+                        overlay.height / 720f, Color.rgb(255, 160, 40))
+                    overlay.fx.shake = 18f
+                    vibrate(40)
+                }
+                continue
+            }
             living++
+            val steer = 1f - exp(-dt * 3f)
+            d.vx += (d.tvx - d.vx) * steer
+            d.vy += (d.tvy - d.vy) * steer
+            for (o in drones) { // drones ek dusre se door rahein
+                if (o === d || o.falling || o.deadAt != 0L) continue
+                val ex = d.x - o.x
+                val ey = d.y - o.y
+                val dist = sqrt(ex * ex + ey * ey)
+                if (dist > 0.001f && dist < 0.14f) {
+                    d.vx += ex / dist * (0.14f - dist) * 6f * dt
+                    d.vy += ey / dist * (0.14f - dist) * 6f * dt
+                }
+            }
             d.x += d.vx * dt
             d.y += d.vy * dt
             if (d.x < 0.10f) {
                 d.x = 0.10f
-                d.vx = abs(d.vx)
+                d.vx = abs(d.vx) * 0.8f
+                d.tvx = abs(d.tvx)
             } else if (d.x > 0.90f) {
                 d.x = 0.90f
-                d.vx = -abs(d.vx)
+                d.vx = -abs(d.vx) * 0.8f
+                d.tvx = -abs(d.tvx)
             }
             if (d.y < 0.20f) {
                 d.y = 0.20f
-                d.vy = abs(d.vy)
+                d.vy = abs(d.vy) * 0.8f
+                d.tvy = abs(d.tvy)
             } else if (d.y > 0.70f) {
                 d.y = 0.70f
-                d.vy = -abs(d.vy)
+                d.vy = -abs(d.vy) * 0.8f
+                d.tvy = -abs(d.tvy)
             }
             if (now >= d.turnAt) {
                 val ang = Random.nextFloat() * 2f * PI.toFloat()
-                d.vx = cos(ang) * d.speed
-                d.vy = sin(ang) * d.speed * 0.6f
+                d.tvx = cos(ang) * d.speed
+                d.tvy = sin(ang) * d.speed * 0.6f
                 d.turnAt = now + 1200L + Random.nextLong(0L, 1500L)
             }
             if (alive) {
@@ -1304,6 +1446,7 @@ class MainActivity : ComponentActivity() {
                     gyroX = if (gyroX > back) gyroX - back else if (gyroX < -back) gyroX + back else 0f
                     gyroY = if (gyroY > back) gyroY - back else if (gyroY < -back) gyroY + back else 0f
                     if (mode == MODE_DRONE) updateDrones(dt, now) else updateTrack(now, dt)
+                    overlay.fx.update(dt, overlay.height.toFloat())
                     syncAim()
                     syncBox()
                 }
@@ -1556,6 +1699,8 @@ class GunController(context: Context, private val cfg: Config) {
     var currentSpread: Float = cfg.baseSpreadPx
         private set
 
+    private var recoilVx = 0f
+    private var recoilVy = 0f
     private val intervalMs: Long = (60000L / max(1, cfg.fireRateRpm)).coerceAtLeast(1L)
     private var triggerHeld = false
     private var lastShotAt = 0L
@@ -1588,6 +1733,8 @@ class GunController(context: Context, private val cfg: Config) {
         triggerHeld = false
         recoilX = 0f
         recoilY = 0f
+        recoilVx = 0f
+        recoilVy = 0f
         currentSpread = cfg.baseSpreadPx
     }
 
@@ -1609,9 +1756,18 @@ class GunController(context: Context, private val cfg: Config) {
         }
 
         // recoil wapas centre
-        val rec = cfg.recoilRecoverPerSec * dt
-        recoilX = towardZero(recoilX, rec)
-        recoilY = towardZero(recoilY, rec)
+        // spring-damper: gun jhatke ke baad natural tareeke se settle hoti hai
+        val k = cfg.recoilRecoverPerSec * 1.3f
+        val damp = 1.6f * sqrt(k)
+        var left = dt
+        while (left > 0f) {
+            val step = min(left, 0.008f)
+            recoilVx += (-k * recoilX - damp * recoilVx) * step
+            recoilVy += (-k * recoilY - damp * recoilVy) * step
+            recoilX += recoilVx * step
+            recoilY += recoilVy * step
+            left -= step
+        }
 
         // spread wapas base
         currentSpread = max(cfg.baseSpreadPx, currentSpread - cfg.spreadRecoverPerSec * dt)
@@ -1647,12 +1803,6 @@ class GunController(context: Context, private val cfg: Config) {
         onShot?.invoke(shotDx, shotDy)
 
         if (ammo <= 0) reload()
-    }
-
-    private fun towardZero(v: Float, step: Float): Float = when {
-        v > step -> v - step
-        v < -step -> v + step
-        else -> 0f
     }
 
     @Suppress("DEPRECATION")
